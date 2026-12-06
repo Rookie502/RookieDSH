@@ -11,7 +11,7 @@ import type { ModelEndpoint } from '@shared/modelTypes';
 import { getConfig } from '../../config/configManager';
 import { addModelEndpoint, listModelEndpoints } from '../../models/ModelRegistry';
 import { checkDeepSeekHarnessVersion } from '../RuntimeRegistry';
-import { DshApiClient } from './DshApiClient';
+import { describeDshApiError, DshApiClient } from './DshApiClient';
 import { DshCapabilityProbe, getPath, isRecord, type DshCapabilitySnapshot } from './DshCapabilityProbe';
 import { listRuntimeModelBindings, removeRuntimeModelBinding, saveRuntimeModelBinding } from './RuntimeModelBindingRegistry';
 
@@ -34,14 +34,23 @@ export class DshProviderBridge {
 
   async getSnapshot(force = false): Promise<DshProviderSnapshot> {
     const snapshot = await this.getProbe(force);
-    const modelGroups = await this.readModelGroups();
+    let modelGroups: DshProviderModelGroup[] = [];
+    let modelGroupsError: string | null = null;
+    try {
+      modelGroups = await this.readModelGroups();
+    } catch (error) {
+      // Provider discovery is an optional control-plane projection. Keep the
+      // page usable and classify the failure instead of rejecting the whole
+      // Runtime snapshot or changing Runtime health.
+      modelGroupsError = describeDshApiError(error);
+    }
     return {
       providers: snapshot.providers.map((entry) => projectProvider(entry, snapshot.settings, snapshot.credentials)),
       modelGroups,
       bindings: listRuntimeModelBindings(),
       capabilities: snapshot.capabilities,
       checkedAt: snapshot.checkedAt,
-      error: snapshot.error,
+      error: snapshot.error ?? modelGroupsError,
     };
   }
 

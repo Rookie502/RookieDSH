@@ -8,6 +8,7 @@ import {
   type RuntimeLaunchSpec,
   type RuntimeLogEntry,
   type RuntimeLogStream,
+  type RuntimeOutputListener,
   type RuntimeStatusListener,
 } from './RuntimeTypes';
 import {
@@ -15,6 +16,8 @@ import {
   isDeepSeekHarnessCommand,
   resolveDeepSeekHarnessLaunchSpec,
 } from './DeepSeekHarness';
+import { redactExternalText } from '../security/externalTextRedaction';
+import { RuntimeOutputChannel } from './RuntimeOutputChannel';
 
 const POLL_INTERVAL_MS = 250;
 const LOG_NOTIFY_DEBOUNCE_MS = 100;
@@ -24,14 +27,33 @@ let child: ChildProcess | null = null;
 let info: RuntimeInfo = { ...INITIAL_INFO };
 let startPromise: Promise<void> | null = null;
 let stopPromise: Promise<void> | null = null;
-let stopRequested = false;
+let runtimeGeneration = 0;
+let stopRequestedGeneration: number | null = null;
 const logs: RuntimeLogEntry[] = [];
 const listeners = new Set<RuntimeStatusListener>();
-let logNotifyTimer: NodeJS.Timeout | null = null;
+const outputChannel = new RuntimeOutputChannel(LOG_NOTIFY_DEBOUNCE_MS);
 
 export interface RuntimeStartOptions {
   timeoutMs?: number;
   reason?: 'normal' | 'update-restart';
+}
+
+/**
+ * Process callbacks can arrive after a restart has already installed a new
+ * process. Both identity checks are required: a PID can be reused and a
+ * ChildProcess object alone does not describe the current lifecycle.
+ */
+export function isCurrentRuntimeProcess(
+  currentGeneration: number,
+  currentProcess: ChildProcess | null,
+  callbackGeneration: number,
+  callbackProcess: ChildProcess,
+): boolean {
+  return currentGeneration === callbackGeneration && currentProcess === callbackProcess;
+}
+
+function isCurrentProcess(proc: ChildProcess, generation: number): boolean {
+  return isCurrentRuntimeProcess(runtimeGeneration, child, generation, proc);
 }
 
 function toErrorMessage(error: unknown): string {
@@ -44,40 +66,40 @@ function notifyStatusChanged(): void {
 }
 
 function setInfo(patch: Partial<RuntimeInfo>): void {
-  info = { ...info, ...patch };
+  const next = {
+    ...info,
+    ...patch,
+    ...(patch.error ? { error: redactExternalText(patch.error) } : {}),
+  };
+  if (next.status === info.status
+    && next.readiness === info.readiness
+    && next.pid === info.pid
+    && next.url === info.url
+    && next.error === info.error
+    && next.startedAt === info.startedAt) return;
+  info = next;
   notifyStatusChanged();
-}
-
-function scheduleLogNotification(): void {
-  if (logNotifyTimer) return;
-  logNotifyTimer = setTimeout(() => {
-    logNotifyTimer = null;
-    notifyStatusChanged();
-  }, LOG_NOTIFY_DEBOUNCE_MS);
 }
 
 function appendLog(stream: RuntimeLogStream, message: string): void {
   const { maxLogEntries, maxLogMessageLength } = getConfig().runtime;
-  const raw = message.trim();
+  const raw = redactExternalText(message).trim();
   const trimmed = raw.length > maxLogMessageLength
     ? `${raw.slice(0, maxLogMessageLength)}…`
     : raw;
   if (!trimmed) return;
 
-  logs.push({
+  const entry: RuntimeLogEntry = {
     timestamp: new Date().toISOString(),
     stream,
     message: trimmed,
-  });
+  };
+  logs.push(entry);
+  outputChannel.push(entry);
 
   if (logs.length > maxLogEntries) logs.splice(0, logs.length - maxLogEntries);
 
-  if (stream === 'stderr' && (info.status === 'STARTING' || info.status === 'RUNNING')) {
-    info = { ...info, error: trimmed };
-  }
-
-  // Batch noisy stdout/stderr bursts into at most one renderer notification per window.
-  scheduleLogNotification();
+  // RuntimeOutputChannel batches noisy bursts independently from lifecycle state.
 }
 
 interface PortOwner {
@@ -217,7 +239,12 @@ export function isRuntimeReadinessTimedOut(startedAt: number, now: number, timeo
   return now - startedAt >= timeoutMs;
 }
 
-async function waitForReady(proc: ChildProcess, config: ReturnType<typeof getConfig>, timeoutMs = resolveRuntimeStartTimeout(config)): Promise<void> {
+async function waitForReady(
+  proc: ChildProcess,
+  generation: number,
+  config: ReturnType<typeof getConfig>,
+  timeoutMs = resolveRuntimeStartTimeout(config),
+): Promise<void> {
   const startedAt = Date.now();
   let processError: Error | null = null;
   let processExited = false;
@@ -237,20 +264,23 @@ async function waitForReady(proc: ChildProcess, config: ReturnType<typeof getCon
   proc.once('exit', onExit);
 
   try {
-    let portReady = info.readiness === 'PORT_READY' || info.readiness === 'WEB_READY' || info.readiness === 'PAGE_READY';
+    let portReady = false;
     while (!isRuntimeReadinessTimedOut(startedAt, Date.now(), timeoutMs)) {
       if (processError) throw processError;
       if (processExited) {
         throw new Error(`Harness process exited before becoming ready (code=${exitCode ?? 'none'}, signal=${exitSignal ?? 'none'})`);
       }
+      if (!isCurrentProcess(proc, generation)) throw new Error('Harness start was cancelled');
       if (!portReady && await probePort(config.harness.url)) {
+        if (!isCurrentProcess(proc, generation)) throw new Error('Harness start was cancelled');
         portReady = true;
-        setInfo({ readiness: 'PORT_READY' });
+        setInfo({ readiness: 'PORT_READY', error: null });
         appendLog('system', 'Harness port is listening.');
       }
       if (portReady && await probeRuntime(config.harness.url)) {
+        if (!isCurrentProcess(proc, generation)) throw new Error('Harness start was cancelled');
         if (info.readiness !== 'WEB_READY' && info.readiness !== 'PAGE_READY') {
-          setInfo({ readiness: 'WEB_READY' });
+          setInfo({ readiness: 'WEB_READY', error: null });
           appendLog('system', 'Harness web endpoint is ready.');
         }
         await delay(100);
@@ -258,7 +288,10 @@ async function waitForReady(proc: ChildProcess, config: ReturnType<typeof getCon
         if (processExited) {
           throw new Error(`Harness process exited after becoming ready (code=${exitCode ?? 'none'}, signal=${exitSignal ?? 'none'})`);
         }
-        if (await probeRuntime(config.harness.url)) return;
+        if (await probeRuntime(config.harness.url)) {
+          if (!isCurrentProcess(proc, generation)) throw new Error('Harness start was cancelled');
+          return;
+        }
       }
       await delay(POLL_INTERVAL_MS);
     }
@@ -270,28 +303,30 @@ async function waitForReady(proc: ChildProcess, config: ReturnType<typeof getCon
   }
 }
 
-function attachProcessListeners(proc: ChildProcess): void {
+function attachProcessListeners(proc: ChildProcess, generation: number): void {
   proc.stdout?.on('data', (chunk: Buffer | string) => appendLog('stdout', String(chunk)));
   proc.stderr?.on('data', (chunk: Buffer | string) => appendLog('stderr', String(chunk)));
 
   proc.on('error', (error) => {
     appendLog('system', `Harness process error: ${error.message}`);
-    if (child === proc) child = null;
+    if (!isCurrentProcess(proc, generation)) return;
+    child = null;
 
-    if (info.status === 'STOPPING' || stopRequested) {
+    if (info.status === 'STOPPING' || stopRequestedGeneration === generation) {
       setInfo({ ...INITIAL_INFO });
-      stopRequested = false;
+      stopRequestedGeneration = null;
     } else if (info.status === 'STARTING' || info.status === 'RUNNING') {
       setInfo({ status: 'FAILED', readiness: 'NOT_STARTED', pid: null, url: null, error: error.message });
     }
   });
 
   proc.on('exit', (code, signal) => {
-    if (child === proc) child = null;
+    if (!isCurrentProcess(proc, generation)) return;
+    child = null;
 
-    if (info.status === 'STOPPING' || stopRequested) {
+    if (info.status === 'STOPPING' || stopRequestedGeneration === generation) {
       appendLog('system', 'Harness process stopped.');
-      stopRequested = false;
+      stopRequestedGeneration = null;
       setInfo({ ...INITIAL_INFO });
       return;
     }
@@ -315,13 +350,18 @@ export function onDshStatusChanged(listener: RuntimeStatusListener): () => void 
   return () => listeners.delete(listener);
 }
 
+/** Subscribe to bounded, batched stdout/stderr output without changing Runtime state. */
+export function onDshOutputChanged(listener: RuntimeOutputListener): () => void {
+  return outputChannel.subscribe(listener);
+}
+
 /** Start the Harness web server. Resolves when the health endpoint is reachable. */
 export function startDsh(options: RuntimeStartOptions = {}): Promise<void> {
   if (startPromise) return startPromise;
   if (info.status === 'STOPPING') return Promise.reject(new Error('Harness is stopping'));
   if (child || info.status === 'RUNNING') return Promise.resolve();
 
-  stopRequested = false;
+  stopRequestedGeneration = null;
   startPromise = startDshInternal(options).finally(() => {
     startPromise = null;
   });
@@ -329,6 +369,7 @@ export function startDsh(options: RuntimeStartOptions = {}): Promise<void> {
 }
 
 async function startDshInternal(options: RuntimeStartOptions): Promise<void> {
+  const generation = ++runtimeGeneration;
   setInfo({ ...INITIAL_INFO, status: 'STARTING' });
 
   const config = getConfig();
@@ -337,19 +378,26 @@ async function startDshInternal(options: RuntimeStartOptions): Promise<void> {
     spec = resolveDeepSeekHarnessLaunchSpec(config);
     appendLog('system', `Starting Harness with ${spec.label}.`);
     await clearOrphanedHarness(config);
+    if (runtimeGeneration !== generation || info.status !== 'STARTING') {
+      throw new Error('Harness start was cancelled');
+    }
     const proc = spawn(spec.command, spec.args, {
       shell: spec.shell,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    if (runtimeGeneration !== generation || info.status !== 'STARTING') {
+      terminateProcess(proc);
+      throw new Error('Harness start was cancelled');
+    }
     child = proc;
-    attachProcessListeners(proc);
+    attachProcessListeners(proc, generation);
     setInfo({ readiness: 'PROCESS_RUNNING', pid: proc.pid ?? null });
     appendLog('system', 'Harness process started.');
 
-    await waitForReady(proc, config, options.timeoutMs);
+    await waitForReady(proc, generation, config, options.timeoutMs);
 
-    if (child !== proc || info.status !== 'STARTING') {
+    if (!isCurrentProcess(proc, generation) || info.status !== 'STARTING') {
       throw new Error('Harness start was cancelled');
     }
 
@@ -363,8 +411,8 @@ async function startDshInternal(options: RuntimeStartOptions): Promise<void> {
     appendLog('system', `Harness is running at ${config.harness.url}.`);
   } catch (error) {
     const message = toErrorMessage(error);
-    if (info.status === 'STARTING') {
-      if (child) {
+    if (runtimeGeneration === generation && info.status === 'STARTING') {
+      if (child && isCurrentProcess(child, generation)) {
         terminateProcess(child);
         child = null;
       }
@@ -381,11 +429,14 @@ export function stopDsh(): Promise<void> {
 
   const proc = child;
   if (!proc) {
+    if (info.status === 'STARTING') runtimeGeneration += 1;
+    stopRequestedGeneration = null;
     if (info.status !== 'STOPPED') setInfo({ ...INITIAL_INFO });
     return Promise.resolve();
   }
 
-  stopRequested = true;
+  const generation = runtimeGeneration;
+  stopRequestedGeneration = generation;
   const shutdownTimeout = getConfig().runtime.shutdownTimeout;
   setInfo({ status: 'STOPPING', error: null });
   appendLog('system', 'Stopping Harness.');
@@ -401,10 +452,10 @@ export function stopDsh(): Promise<void> {
       resolve();
     };
     const timer = setTimeout(() => {
-      if (child === proc) {
+      if (isCurrentProcess(proc, generation)) {
         terminateProcess(proc);
         child = null;
-        stopRequested = false;
+        stopRequestedGeneration = null;
         const message = `Harness did not stop within ${shutdownTimeout / 1000}s`;
         appendLog('system', message);
         setInfo({ status: 'FAILED', pid: null, url: null, error: message });
@@ -424,20 +475,21 @@ export function stopDsh(): Promise<void> {
 
 /** Mark the BrowserView document as ready after the runtime HTTP endpoint is ready. */
 export function markDshPageReady(): void {
-  if (info.status === 'RUNNING' && (info.readiness === 'WEB_READY' || info.readiness === 'PAGE_READY')) {
+  if ((info.status === 'STARTING' || info.status === 'RUNNING')
+    && (info.readiness === 'WEB_READY' || info.readiness === 'PAGE_READY')) {
     setInfo({ readiness: 'PAGE_READY' });
   }
 }
 
 /** Best-effort synchronous fallback for abrupt Electron process termination. */
 export function cleanupDshSync(): void {
-  if (logNotifyTimer) clearTimeout(logNotifyTimer);
-  logNotifyTimer = null;
+  outputChannel.clear();
+  runtimeGeneration += 1;
+  stopRequestedGeneration = null;
 
   const proc = child;
   if (proc) {
     child = null;
-    stopRequested = false;
     if (process.platform === 'win32' && proc.pid != null) {
       try {
         execFileSync('taskkill.exe', ['/pid', String(proc.pid), '/t', '/f'], { stdio: 'ignore' });

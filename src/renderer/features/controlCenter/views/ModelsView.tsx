@@ -4,6 +4,7 @@ import type {
   DshProvider,
   ModelEndpoint,
   ModelEndpointInput,
+  PlatformResource,
   RuntimeBindingInput,
   RuntimeModelBinding,
 } from '@shared/types';
@@ -15,6 +16,7 @@ interface ModelsViewProps {
   providers: DshProvider[];
   bindings: RuntimeModelBinding[];
   capabilities: DshCapabilitySet | null;
+  platformModels: PlatformResource[];
   onRefreshProviders: () => void;
   onImportProvider: (providerId: string) => Promise<void>;
   onBindEndpoint: (input: RuntimeBindingInput) => Promise<void>;
@@ -36,6 +38,7 @@ export default function ModelsView({
   providers,
   bindings,
   capabilities,
+  platformModels,
   onRefreshProviders,
   onImportProvider,
   onBindEndpoint,
@@ -132,8 +135,9 @@ export default function ModelsView({
     setBusyId(id);
     setError(null);
     try {
-      const removed = await window.rookiedsh?.models.remove(id);
-      if (removed) onChange(endpoints.filter((item) => item.id !== id));
+      const result = await window.rookiedsh?.models.remove(id);
+      if (result?.outcome === 'REJECTED') setError(result.conflict?.message ?? t('common.notAvailable'));
+      else if (result?.outcome === 'DELETED') onChange(endpoints.filter((item) => item.id !== id));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -172,6 +176,20 @@ export default function ModelsView({
 
   return (
     <div className="control-center-view-stack">
+      <article className="control-card">
+        <div className="card-kicker">{t('models.platformEyebrow')}</div>
+        <h2>{t('models.aiResources')}</h2>
+        <div className="entity-list">
+          {platformModels.length === 0 && <p className="muted-text">{t('models.noPlatformResources')}</p>}
+          {platformModels.map((resource) => (
+            <div className="entity-row" key={resource.id}>
+              <strong>{resource.name}</strong>
+              <span><em>{resource.type === 'MODEL_ENDPOINT' ? t('models.endpoint') : t('models.model')}</em>{resource.status}</span>
+              {resource.metadata.endpointId && <span><em>{t('models.endpointId')}</em>{resource.metadata.endpointId}</span>}
+            </div>
+          ))}
+        </div>
+      </article>
       <article className="control-card">
         <div className="card-heading">
           <div>

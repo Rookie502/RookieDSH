@@ -1,5 +1,6 @@
 import type { RuntimeInfo, RuntimeStatus } from '@shared/types';
 import type { DshCapabilitySet } from '@shared/runtimeBindingTypes';
+import type { RuntimeExecutionPort } from '../execution/RuntimeExecutionPort';
 
 export interface RuntimeDescription {
   id: string;
@@ -17,6 +18,8 @@ export interface RuntimeAdapter {
   start(): Promise<void>;
   stop(): Promise<void>;
   restart(): Promise<void>;
+  /** Null means this runtime has no confirmed structured execution surface. */
+  getExecutionPort?(): RuntimeExecutionPort | null;
 }
 
 export type { RuntimeInfo, RuntimeStatus };

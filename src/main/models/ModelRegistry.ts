@@ -6,6 +6,7 @@ import type {
   ModelEndpointStatus,
   ModelEndpointType,
 } from '@shared/modelTypes';
+import type { DeleteResult } from '@shared/coreTypes';
 import { getCoreSnapshot, updateCoreSnapshot } from '../core/store/coreStore';
 import { createDiscoveredModelStates, deriveEndpointStatus, type ModelEndpointKnownStatus } from './endpointHealth';
 
@@ -51,18 +52,29 @@ export function addModelEndpoint(input: ModelEndpointInput): ModelEndpoint {
   return endpoint;
 }
 
-export function removeModelEndpoint(id: string): boolean {
-  let removed = false;
+export function removeModelEndpoint(id: string): DeleteResult {
+  const snapshot = getCoreSnapshot();
+  if (!snapshot.modelEndpoints.some((endpoint) => endpoint.id === id)) return { outcome: 'NO_OP', conflict: null };
+  const bindingCount = snapshot.runtimeModelBindings.filter((binding) => binding.endpointId === id).length;
+  const explicitBindingCount = snapshot.bindings.filter((binding) => binding.id.startsWith('manual:') && (
+    binding.targetId === id || binding.targetId.startsWith(`model:${id}:`)
+  )).length;
+  const workspaceBindingCount = snapshot.workspaces.filter((workspace) => workspace.modelEndpointId === id).length;
+  if (bindingCount > 0 || explicitBindingCount > 0 || workspaceBindingCount > 0) {
+    return {
+      outcome: 'REJECTED',
+      conflict: {
+        code: 'MODEL_ENDPOINT_DELETE_CONFLICT',
+        message: `Model endpoint cannot be removed while ${workspaceBindingCount} Workspace binding(s), ${bindingCount} Runtime binding(s) and ${explicitBindingCount} explicit binding(s) still reference it.`,
+        details: { endpointId: id, workspaceBindingCount, bindingCount, explicitBindingCount },
+      },
+    };
+  }
   updateCoreSnapshot((database) => {
     const index = database.modelEndpoints.findIndex((endpoint) => endpoint.id === id);
-    if (index < 0) return;
-    database.modelEndpoints.splice(index, 1);
-    removed = true;
-    for (const workspace of database.workspaces) {
-      if (workspace.modelEndpointId === id) workspace.modelEndpointId = null;
-    }
+    if (index >= 0) database.modelEndpoints.splice(index, 1);
   });
-  return removed;
+  return { outcome: 'DELETED', conflict: null };
 }
 
 export async function checkModelEndpoint(id: string): Promise<ModelEndpoint> {

@@ -38,11 +38,16 @@ try {
     workspaceId: workspace.id,
     title: 'Foundation smoke task',
   }, 'task-1', timestamp);
-  operations.updateTaskStatusRecord(database, task.id, 'COMPLETED', timestamp);
+  operations.updateTaskStatusRecord(database, task.id, 'READY', timestamp);
   const run = operations.createRunRecord(database, {
     taskId: task.id,
     runtimeType: 'dsh',
-  }, 'run-1');
+  }, 'run-1', timestamp);
+  operations.updateRunRecord(database, run.id, { status: 'PREPARING' }, timestamp);
+  operations.updateTaskStatusRecord(database, task.id, 'RUNNING', timestamp);
+  operations.updateRunRecord(database, run.id, { status: 'RUNNING' }, timestamp);
+  operations.updateRunRecord(database, run.id, { status: 'SUCCEEDED' }, timestamp);
+  operations.updateTaskStatusRecord(database, task.id, 'COMPLETED', timestamp);
   operations.createEventRecord(database, {
     source: 'rookiedsh',
     type: 'core.smoke',
@@ -50,7 +55,7 @@ try {
   }, 'event-1', timestamp);
 
   const overview = operations.getOverview(database);
-  assert.equal(run.status, 'CREATED');
+  assert.equal(run.status, 'SUCCEEDED');
   assert.equal(overview.workspaceCount, 1);
   assert.equal(overview.activeRunCount, 0);
   assert.equal(overview.completedTaskCount, 1);

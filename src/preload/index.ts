@@ -2,17 +2,22 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { Language, RookieDshConfig, UpdateConfig } from '@shared/configTypes';
 import type {
   CoreOverview,
+  DeleteResult,
   ControlCenterState,
   FloatingPosition,
   RookieDshApi,
   Run,
+  RunContextPreflight,
   RunCreateInput,
+  RunUpdateInput,
   Task,
   TaskCreateInput,
+  TaskUpdateInput,
   TaskStatusUpdateInput,
   RuntimeInfo,
   RuntimeDiagnostics,
   RuntimeLogEntry,
+  RuntimeOutputBatch,
   DshCapabilitySet,
   DshCredentialStatus,
   DshProviderModelGroup,
@@ -27,15 +32,25 @@ import type {
   RuntimeUpdateResult,
   UpdateHistory,
   UpdateStatus,
+  ExecutionPreflightResult,
+  ExecutionStartResult,
+  CommandReceipt,
   ShellPage,
   WorkspaceBindingInput,
   Workspace,
   WorkspaceCreateInput,
+  PlatformBinding,
+  PlatformBindingInput,
+  PlatformOverview,
+  PlatformResource,
+  PlatformWorkspaceCreateInput,
+  PlatformWorkspaceUpdateInput,
+  PlatformWorkspaceView,
 } from '@shared/types';
 
 const api: RookieDshApi = {
   get appVersion() {
-    return '0.5.2';
+    return '0.7.2';
   },
   config: {
     get: () => ipcRenderer.invoke('config:get') as Promise<RookieDshConfig>,
@@ -45,6 +60,7 @@ const api: RookieDshApi = {
   runtime: {
     start: () => ipcRenderer.invoke('runtime:start') as Promise<void>,
     stop: () => ipcRenderer.invoke('runtime:stop') as Promise<void>,
+    restart: () => ipcRenderer.invoke('runtime:restart') as Promise<void>,
     getStatus: () => ipcRenderer.invoke('runtime:getStatus') as Promise<RuntimeInfo>,
     getLogs: () => ipcRenderer.invoke('runtime:getLogs') as Promise<RuntimeLogEntry[]>,
     getDiagnostics: () => ipcRenderer.invoke('runtime:getDiagnostics') as Promise<RuntimeDiagnostics>,
@@ -54,6 +70,11 @@ const api: RookieDshApi = {
       ipcRenderer.on('runtime:statusChanged', handler);
       return () => ipcRenderer.removeListener('runtime:statusChanged', handler);
     },
+    onOutputChanged: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, batch: RuntimeOutputBatch) => listener(batch);
+      ipcRenderer.on('runtime:outputChanged', handler);
+      return () => ipcRenderer.removeListener('runtime:outputChanged', handler);
+    },
   },
   core: {
     getOverview: () => ipcRenderer.invoke('core:overview') as Promise<CoreOverview>,
@@ -61,7 +82,7 @@ const api: RookieDshApi = {
       create: (input: WorkspaceCreateInput) => ipcRenderer.invoke('workspace:create', input) as Promise<Workspace>,
       list: () => ipcRenderer.invoke('workspace:list') as Promise<Workspace[]>,
       get: (id: string) => ipcRenderer.invoke('workspace:get', id) as Promise<Workspace | null>,
-      deleteMetadata: (id: string) => ipcRenderer.invoke('workspace:deleteMetadata', id) as Promise<boolean>,
+      deleteMetadata: (id: string) => ipcRenderer.invoke('workspace:deleteMetadata', id) as Promise<DeleteResult>,
       bind: (id: string, input: WorkspaceBindingInput) => ipcRenderer.invoke('workspace:bind', id, input) as Promise<Workspace>,
     },
     tasks: {
@@ -82,7 +103,7 @@ const api: RookieDshApi = {
   models: {
     list: () => ipcRenderer.invoke('models:list') as Promise<ModelEndpoint[]>,
     add: (input: ModelEndpointInput) => ipcRenderer.invoke('models:add', input) as Promise<ModelEndpoint>,
-    remove: (id: string) => ipcRenderer.invoke('models:remove', id) as Promise<boolean>,
+    remove: (id: string) => ipcRenderer.invoke('models:remove', id) as Promise<DeleteResult>,
     check: (id: string) => ipcRenderer.invoke('models:check', id) as Promise<ModelEndpoint>,
     discover: (id: string) => ipcRenderer.invoke('models:discover', id) as Promise<ModelEndpoint>,
   },
@@ -112,6 +133,56 @@ const api: RookieDshApi = {
       ipcRenderer.on('updates:progressChanged', handler);
       return () => ipcRenderer.removeListener('updates:progressChanged', handler);
     },
+  },
+  platform: {
+    resources: {
+      list: () => ipcRenderer.invoke('platform:resources:list') as Promise<PlatformResource[]>,
+    },
+    runtime: {
+      list: () => ipcRenderer.invoke('platform:runtime:list') as Promise<PlatformResource[]>,
+    },
+    models: {
+      list: () => ipcRenderer.invoke('platform:models:list') as Promise<PlatformResource[]>,
+    },
+    workspace: {
+      list: () => ipcRenderer.invoke('platform:workspace:list') as Promise<PlatformWorkspaceView[]>,
+      create: (input: PlatformWorkspaceCreateInput) => ipcRenderer.invoke('platform:workspace:create', input) as Promise<PlatformWorkspaceView>,
+      update: (id: string, input: PlatformWorkspaceUpdateInput) => ipcRenderer.invoke('platform:workspace:update', id, input) as Promise<PlatformWorkspaceView>,
+      deleteMetadata: (id: string) => ipcRenderer.invoke('platform:workspace:deleteMetadata', id) as Promise<DeleteResult>,
+      bind: (id: string, input: PlatformBindingInput) => ipcRenderer.invoke('platform:workspace:bind', id, input) as Promise<PlatformWorkspaceView>,
+    },
+    bindings: {
+      list: () => ipcRenderer.invoke('platform:bindings:list') as Promise<PlatformBinding[]>,
+      create: (input: PlatformBindingInput) => ipcRenderer.invoke('platform:bindings:create', input) as Promise<PlatformBinding>,
+      remove: (id: string) => ipcRenderer.invoke('platform:bindings:remove', id) as Promise<boolean>,
+    },
+    tasks: {
+      list: (workspaceId?: string) => ipcRenderer.invoke('platform:tasks:list', workspaceId) as Promise<Task[]>,
+      create: (input: TaskCreateInput) => ipcRenderer.invoke('platform:tasks:create', input) as Promise<Task>,
+      get: (id: string) => ipcRenderer.invoke('platform:tasks:get', id) as Promise<Task | null>,
+      update: (id: string, input: TaskUpdateInput) => ipcRenderer.invoke('platform:tasks:update', id, input) as Promise<Task>,
+    },
+    runs: {
+      list: (taskId?: string, workspaceId?: string) => ipcRenderer.invoke('platform:runs:list', taskId, workspaceId) as Promise<Run[]>,
+      create: (input: RunCreateInput) => ipcRenderer.invoke('platform:runs:create', input) as Promise<Run>,
+      get: (id: string) => ipcRenderer.invoke('platform:runs:get', id) as Promise<Run | null>,
+      update: (id: string, input: RunUpdateInput) => ipcRenderer.invoke('platform:runs:update', id, input) as Promise<Run>,
+      preflight: (input: { taskId?: string; runId?: string }) => ipcRenderer.invoke('platform:runs:preflight', input) as Promise<RunContextPreflight>,
+    },
+    events: {
+      list: (limit?: number) => ipcRenderer.invoke('platform:events:list', limit) as Promise<import('@shared/coreTypes').CoreEvent[]>,
+      subscribe: (listener) => {
+        const handler = (_event: Electron.IpcRendererEvent, platformEvent: import('@shared/coreTypes').CoreEvent) => listener(platformEvent);
+        ipcRenderer.on('platform:event', handler);
+        return () => ipcRenderer.removeListener('platform:event', handler);
+      },
+    },
+    overview: () => ipcRenderer.invoke('platform:overview') as Promise<PlatformOverview>,
+  },
+  execution: {
+    preflight: (taskId: string) => ipcRenderer.invoke('execution:preflight', taskId) as Promise<ExecutionPreflightResult>,
+    startRun: (taskId: string) => ipcRenderer.invoke('execution:startRun', taskId) as Promise<ExecutionStartResult>,
+    cancelRun: (runId: string) => ipcRenderer.invoke('execution:cancelRun', runId) as Promise<CommandReceipt>,
   },
   shell: {
     setPage: (page: ShellPage) => { ipcRenderer.send('shell:setPage', page); },

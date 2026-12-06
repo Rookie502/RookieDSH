@@ -1,5 +1,5 @@
 import type { RookieDshConfig } from '@shared/configTypes';
-import type { CoreOverview, RuntimeDiagnostics, RuntimeInfo, RuntimeLogEntry } from '@shared/types';
+import type { CoreOverview, PlatformOverview, RuntimeDiagnostics, RuntimeInfo, RuntimeLogEntry } from '@shared/types';
 import { t } from '../../../i18n';
 import CoreOverviewCard from '../CoreOverviewCard';
 import DiagnosticsCard from '../DiagnosticsCard';
@@ -20,6 +20,7 @@ interface OverviewViewProps {
   providerCount: number;
   bindingCount: number;
   providerSyncHealthy: boolean | null;
+  platformOverview: PlatformOverview | null;
 }
 
 export default function OverviewView({
@@ -36,6 +37,7 @@ export default function OverviewView({
   providerCount,
   bindingCount,
   providerSyncHealthy,
+  platformOverview,
 }: OverviewViewProps) {
   const uptime = info.startedAt && info.status === 'RUNNING'
     ? formatDuration(Math.max(0, now - Date.parse(info.startedAt)))
@@ -43,6 +45,29 @@ export default function OverviewView({
 
   return (
     <div className="control-center-view-stack">
+      <article className="control-card">
+        <div className="card-kicker">{t('overview.platformEyebrow')}</div>
+        <h2>{t('overview.platformTitle')}</h2>
+        <div className="core-metrics">
+          <Metric label={t('overview.resourceRuntimes')} value={platformOverview?.resourceCounts.RUNTIME ?? 0} />
+          <Metric label={t('overview.resourceModels')} value={(platformOverview?.resourceCounts.MODEL_ENDPOINT ?? 0) + (platformOverview?.resourceCounts.MODEL ?? 0)} />
+          <Metric label={t('overview.resourceWorkspaces')} value={platformOverview?.resourceCounts.WORKSPACE ?? 0} />
+          <Metric label={t('overview.bindings')} value={platformOverview?.bindingCount ?? 0} />
+          <Metric label={t('overview.runtimeHealth')} value={platformOverview?.health.runtime ?? t('common.notAvailable')} />
+          <Metric label={t('overview.modelHealth')} value={platformOverview?.health.models ?? t('common.notAvailable')} />
+        </div>
+        <div className="core-metrics">
+          <Metric label={t('overview.activeTasks')} value={platformOverview?.operations.activeTasks ?? 0} />
+          <Metric label={t('overview.runningTasks')} value={platformOverview?.operations.runningTasks ?? 0} />
+          <Metric label={t('overview.recentRuns')} value={platformOverview?.operations.recentRuns ?? 0} />
+        </div>
+        <div className="core-latest-event">
+          <span>{t('overview.recentEvents')}</span>
+          {platformOverview?.recentEvents.length ? platformOverview.recentEvents.slice(0, 5).map((event) => (
+            <strong key={event.id}>{event.type}</strong>
+          )) : <strong>{t('overview.noEvents')}</strong>}
+        </div>
+      </article>
       <CoreOverviewCard overview={overview} />
       <article className="control-card">
         <div className="card-kicker">{t('overview.eyebrow')}</div>

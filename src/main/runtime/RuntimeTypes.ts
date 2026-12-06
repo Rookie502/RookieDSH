@@ -1,9 +1,10 @@
-import type { RuntimeInfo } from '@shared/types';
+import type { RuntimeInfo, RuntimeOutputBatch } from '@shared/types';
 
 export type {
   RuntimeInfo,
   RuntimeLogEntry,
   RuntimeLogStream,
+  RuntimeOutputBatch,
   RuntimeReadiness,
   RuntimeStatus,
 } from '@shared/types';
@@ -16,6 +17,7 @@ export interface RuntimeLaunchSpec {
 }
 
 export type RuntimeStatusListener = (info: RuntimeInfo) => void;
+export type RuntimeOutputListener = (batch: RuntimeOutputBatch) => void;
 
 export const INITIAL_RUNTIME_INFO: RuntimeInfo = {
   status: 'STOPPED',

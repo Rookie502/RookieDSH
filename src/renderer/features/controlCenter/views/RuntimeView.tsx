@@ -16,6 +16,8 @@ interface RuntimeViewProps {
   capabilities: DshCapabilitySet | null;
   providerCount: number;
   onManageProviders: () => void;
+  boundModelCount: number;
+  workspaceUsage: number;
 }
 
 export default function RuntimeView({
@@ -31,6 +33,8 @@ export default function RuntimeView({
   capabilities,
   providerCount,
   onManageProviders,
+  boundModelCount,
+  workspaceUsage,
 }: RuntimeViewProps) {
   return (
     <div className="control-center-view-stack">
@@ -59,6 +63,10 @@ export default function RuntimeView({
           <Capability label={t('runtime.credentialWrite')} value={capabilities?.credentialWrite ?? false} />
           <Capability label={t('runtime.modelDiscovery')} value={capabilities?.modelDiscovery ?? false} />
           <Capability label={t('runtime.acp')} value={capabilities?.acp === 'detected'} unknown={capabilities?.acp === 'unknown'} />
+        </div>
+        <div className="runtime-metrics">
+          <div className="runtime-metric"><span>{t('runtime.boundModels')}</span><strong>{boundModelCount}</strong></div>
+          <div className="runtime-metric"><span>{t('runtime.workspaceUsage')}</span><strong>{workspaceUsage}</strong></div>
         </div>
         {capabilities?.compatibilityWarning && <p className="inline-error">{capabilities.compatibilityWarning}</p>}
         <div className="card-actions">

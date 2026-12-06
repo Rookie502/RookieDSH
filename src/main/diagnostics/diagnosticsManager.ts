@@ -7,6 +7,7 @@ import type {
   RuntimeInfo,
   RuntimeStatus,
 } from '@shared/types';
+import { redactExternalError, redactExternalText } from '../security/externalTextRedaction';
 
 const DIAGNOSTICS_FILE_NAME = 'diagnostics.json';
 const MAX_EVENTS = 100;
@@ -67,13 +68,13 @@ function normalizeDiagnostics(value: unknown): RuntimeDiagnostics {
     .map((event) => ({
       timestamp: event.timestamp as string,
       status: event.status as RuntimeStatus,
-      message: event.message as string,
+      message: redactExternalText(event.message),
     }));
 
   return {
     lastStartTime: nullableString(source.lastStartTime),
     lastStopTime: nullableString(source.lastStopTime),
-    lastError: nullableString(source.lastError),
+    lastError: nullableString(source.lastError) ? redactExternalText(source.lastError) : null,
     startupDuration: typeof source.startupDuration === 'number' && source.startupDuration >= 0
       ? source.startupDuration
       : null,
@@ -109,7 +110,7 @@ function loadDiagnostics(): RuntimeDiagnostics {
 }
 
 function statusMessage(info: RuntimeInfo): string {
-  if (info.status === 'FAILED') return info.error ?? 'Runtime failed.';
+  if (info.status === 'FAILED') return redactExternalText(info.error ?? 'Runtime failed.');
   if (info.status === 'RUNNING') return 'Runtime is running.';
   if (info.status === 'STARTING') return 'Runtime startup started.';
   if (info.status === 'STOPPING') return 'Runtime shutdown started.';
@@ -148,7 +149,7 @@ export function recordRuntimeStatus(info: RuntimeInfo): void {
     if (diagnostics.lastStartTime) {
       next.startupDuration = Math.max(0, Date.parse(timestamp) - Date.parse(diagnostics.lastStartTime));
     }
-    if (info.status === 'FAILED') next.lastError = info.error ?? 'Runtime failed.';
+    if (info.status === 'FAILED') next.lastError = redactExternalError(info.error ?? 'Runtime failed.');
   } else if (info.status === 'STOPPED') {
     next.lastStopTime = timestamp;
   }

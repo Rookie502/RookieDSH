@@ -14,19 +14,21 @@ import type {
   ModelEndpointInput,
   ShellPage,
   TaskStatusUpdateInput,
+  TaskUpdateInput,
   WorkspaceBindingInput,
   WorkspaceCreateInput,
   TaskCreateInput,
   RunCreateInput,
+  RunUpdateInput,
+  CoreEvent,
   RuntimeBindingInput,
+  RuntimeOutputBatch,
+  PlatformBindingInput,
+  PlatformWorkspaceCreateInput,
+  PlatformWorkspaceUpdateInput,
 } from '@shared/types';
 import { getConfig, saveConfig } from './config/configManager';
 import {
-  bindWorkspace,
-  createRun,
-  createTask,
-  createWorkspace,
-  deleteWorkspaceMetadata,
   getCoreOverview,
   getRun,
   getTask,
@@ -36,8 +38,33 @@ import {
   listTasks,
   listWorkspaces,
   recordEvent,
-  updateTaskStatus,
 } from './core/services/coreService';
+import {
+  platformBindingCreate,
+  platformBindingRemove,
+  platformBindingsList,
+  platformModelsList,
+  platformOverview,
+  platformResourcesList,
+  platformRuntimeList,
+  platformWorkspaceBind,
+  platformWorkspaceBindCore,
+  platformWorkspaceCreate,
+  platformWorkspaceDelete,
+  platformWorkspaceList,
+  platformWorkspaceUpdate,
+  platformTaskCreate,
+  platformTaskGet,
+  platformTaskList,
+  platformTaskUpdate,
+  platformRunCreate,
+  platformRunGet,
+  platformRunList,
+  platformRunUpdate,
+  platformRunPreflight,
+  platformEventList,
+} from './platform/services/platformService';
+import { subscribePlatformEvents } from './platform/events/eventBus';
 import { getDiagnostics, recordRuntimeStatus } from './diagnostics/diagnosticsManager';
 import {
   addModelEndpoint,
@@ -51,15 +78,19 @@ import {
   getRuntimeLogs,
   getRuntimeStatus,
   markRuntimePageReady,
+  onDshOutputChanged,
   onDshStatusChanged,
   startRuntime,
   stopRuntime,
 } from './runtime/RuntimeManager';
-import { checkDeepSeekHarnessVersion, listRuntimeInstances, syncDeepSeekHarnessRuntime } from './runtime/RuntimeRegistry';
+import { checkDeepSeekHarnessVersion, listRuntimeInstances, syncCodexRuntime, syncDeepSeekHarnessRuntime } from './runtime/RuntimeRegistry';
 import { DeepSeekHarnessAdapter } from './runtime/adapters/DeepSeekHarnessAdapter';
+import { CodexAdapter } from './runtime/adapters/CodexAdapter';
+import { ExecutionService } from './runtime/execution/ExecutionService';
 import { DshProviderBridge } from './runtime/dsh/DshProviderBridge';
 import { UpdateExecutor } from './updates/UpdateExecutor';
 import { checkForUpdates, getUpdateStatus } from './updates/updateManager';
+import { RuntimeOperationCoordinator } from './runtime/RuntimeOperationCoordinator';
 
 const isDev = !app.isPackaged;
 const DEV_SERVER_URL = process.env.ROOKIE_DSH_DEV_SERVER_URL ?? 'http://localhost:5173';
@@ -67,6 +98,8 @@ const STARTUP_STARTED_AT = Number(process.env.ROOKIE_DSH_DEV_STARTED_AT) || Date
 const FLOATING_EDGE_GAP = 16;
 const FLOATING_BUTTON_SIZE = 56;
 const FLOATING_VIEW_SIZE = FLOATING_BUTTON_SIZE;
+const HARNESS_LOAD_RETRY_LIMIT = 1;
+const HARNESS_LOAD_RETRY_DELAY_MS = 300;
 
 let mainWindow: BrowserWindow | null = null;
 let harnessView: BrowserView | null = null;
@@ -76,6 +109,9 @@ let harnessAttached = false;
 let floatingAttached = false;
 let controlCenterAttached = false;
 let harnessNeedsReload = true;
+let harnessLoadRetryCount = 0;
+let harnessLoadRetryTimer: NodeJS.Timeout | null = null;
+let harnessLoadAttempt = 0;
 let currentShellPage: ShellPage = 'harness';
 let controlCenterState: ControlCenterState = 'CLOSED';
 let controlCenterWidth = CONTROL_CENTER_WIDTH_DEFAULT;
@@ -89,6 +125,13 @@ let floatingPosition: FloatingPosition = {
   right: FLOATING_EDGE_GAP,
   bottom: FLOATING_EDGE_GAP,
 };
+
+const runtimeOperationCoordinator = new RuntimeOperationCoordinator();
+const codexAdapter = new CodexAdapter();
+const executionService = new ExecutionService(
+  new Map([['codex', codexAdapter]]),
+  runtimeOperationCoordinator,
+);
 
 const runtimeUpdateExecutor = new UpdateExecutor({
   requestConfirmation: async (check) => {
@@ -127,6 +170,17 @@ function broadcastRuntimeStatus(info: ReturnType<typeof getRuntimeStatus>): void
   }
 }
 
+function broadcastRuntimeOutput(batch: RuntimeOutputBatch): void {
+  const targets = [
+    ...BrowserWindow.getAllWindows().map((win) => win.webContents),
+    floatingView?.webContents,
+    controlCenterView?.webContents,
+  ];
+  for (const contents of targets) {
+    if (contents && !contents.isDestroyed()) contents.send('runtime:outputChanged', batch);
+  }
+}
+
 function broadcastUpdateProgress(progress: ReturnType<typeof runtimeUpdateExecutor.getProgress>): void {
   const targets = [
     ...BrowserWindow.getAllWindows().map((win) => win.webContents),
@@ -137,6 +191,19 @@ function broadcastUpdateProgress(progress: ReturnType<typeof runtimeUpdateExecut
     if (contents && !contents.isDestroyed()) contents.send('updates:progressChanged', progress);
   }
 }
+
+function broadcastPlatformEvent(event: CoreEvent): void {
+  const targets = [
+    ...BrowserWindow.getAllWindows().map((win) => win.webContents),
+    floatingView?.webContents,
+    controlCenterView?.webContents,
+  ];
+  for (const contents of targets) {
+    if (contents && !contents.isDestroyed()) contents.send('platform:event', event);
+  }
+}
+
+subscribePlatformEvents(broadcastPlatformEvent);
 
 function updateHarnessBounds(): void {
   if (!mainWindow || mainWindow.isDestroyed() || !harnessView || harnessView.webContents.isDestroyed()) return;
@@ -263,6 +330,14 @@ function hideControlCenterView(): void {
   controlCenterAttached = false;
 }
 
+function isSameHarnessUrl(left: string, right: string): boolean {
+  try {
+    return new URL(left).href === new URL(right).href;
+  } catch {
+    return left === right;
+  }
+}
+
 function setControlCenterState(nextState: ControlCenterState): void {
   if (controlCenterState === nextState) return;
   controlCenterState = nextState;
@@ -278,21 +353,18 @@ function setControlCenterState(nextState: ControlCenterState): void {
 
 function showHarnessView(): void {
   if (!mainWindow || mainWindow.isDestroyed() || !harnessView || harnessView.webContents.isDestroyed()) return;
-  if (harnessNeedsReload) {
-    harnessNeedsReload = false;
-    void harnessView.webContents.loadURL(getConfig().harness.url).catch((error: unknown) => {
-      harnessNeedsReload = true;
-      console.error('Harness UI load failed:', error);
-    });
+  if (!harnessAttached) {
+    try {
+      mainWindow.addBrowserView(harnessView);
+    } catch {
+      return;
+    }
+    harnessAttached = true;
   }
-  if (harnessAttached) return;
-  try {
-    mainWindow.addBrowserView(harnessView);
-  } catch {
-    return;
-  }
-  harnessAttached = true;
   updateHarnessBounds();
+  const configuredUrl = getConfig().harness.url;
+  const currentUrl = harnessView.webContents.getURL();
+  if (harnessNeedsReload || !isSameHarnessUrl(currentUrl, configuredUrl)) loadHarnessPage(harnessNeedsReload);
   if (controlCenterState === 'OPEN') bringControlCenterViewToFront();
   bringFloatingViewToFront();
 }
@@ -305,6 +377,43 @@ function hideHarnessView(): void {
     // The window may already be destroying.
   }
   harnessAttached = false;
+}
+
+function clearHarnessLoadRetry(): void {
+  if (harnessLoadRetryTimer) clearTimeout(harnessLoadRetryTimer);
+  harnessLoadRetryTimer = null;
+}
+
+function loadHarnessPage(force: boolean): void {
+  if (!harnessView || harnessView.webContents.isDestroyed()) return;
+  const configuredUrl = getConfig().harness.url;
+  const currentUrl = harnessView.webContents.getURL();
+  if (!force && !harnessNeedsReload && isSameHarnessUrl(currentUrl, configuredUrl)) return;
+
+  harnessNeedsReload = false;
+  const attempt = ++harnessLoadAttempt;
+  void harnessView.webContents.loadURL(configuredUrl).catch((error: unknown) => {
+    if (attempt !== harnessLoadAttempt || harnessView?.webContents.isDestroyed()) return;
+    harnessNeedsReload = true;
+    console.error('Harness UI load failed:', error);
+  });
+}
+
+function scheduleHarnessLoadRetry(reason: string): void {
+  harnessNeedsReload = true;
+  if (harnessLoadRetryTimer || harnessLoadRetryCount >= HARNESS_LOAD_RETRY_LIMIT) return;
+  const runtime = getRuntimeStatus();
+  if (runtime.status !== 'RUNNING' && runtime.readiness !== 'WEB_READY' && runtime.readiness !== 'PAGE_READY') return;
+
+  harnessLoadRetryCount += 1;
+  console.warn(`RookieDSH: retrying Harness BrowserView load once after ${reason}.`);
+  harnessLoadRetryTimer = setTimeout(() => {
+    harnessLoadRetryTimer = null;
+    if (isQuitting || !harnessView || harnessView.webContents.isDestroyed()) return;
+    const currentRuntime = getRuntimeStatus();
+    if (currentRuntime.status !== 'RUNNING' && currentRuntime.readiness !== 'WEB_READY' && currentRuntime.readiness !== 'PAGE_READY') return;
+    loadHarnessPage(true);
+  }, HARNESS_LOAD_RETRY_DELAY_MS);
 }
 
 function stopFloatingDrag(): void {
@@ -338,6 +447,8 @@ function updateFloatingDrag(): void {
 
 function disposeEmbeddedViews(): void {
   stopFloatingDrag();
+  clearHarnessLoadRetry();
+  harnessLoadAttempt += 1;
 
   const win = mainWindow;
   if (!win || win.isDestroyed()) {
@@ -400,14 +511,24 @@ function createHarnessView(): BrowserView {
   });
 
   view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  view.webContents.on('did-start-loading', () => {
+    console.log('RookieDSH: Harness BrowserView started loading.');
+  });
   view.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith(getConfig().harness.url)) event.preventDefault();
   });
   view.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
-    harnessNeedsReload = true;
     console.error(`Harness UI failed to load (${errorCode}): ${errorDescription}`);
+    scheduleHarnessLoadRetry(`did-fail-load ${errorCode}`);
+  });
+  view.webContents.on('render-process-gone', (_event, details) => {
+    console.error(`Harness BrowserView render process gone (${details.reason}).`);
+    scheduleHarnessLoadRetry(`render-process-gone ${details.reason}`);
   });
   view.webContents.on('did-finish-load', () => {
+    harnessNeedsReload = false;
+    harnessLoadRetryCount = 0;
+    clearHarnessLoadRetry();
     markRuntimePageReady();
     console.log(`ROOKIE_DSH_METRIC harness-ready-ms=${Date.now() - STARTUP_STARTED_AT}`);
   });
@@ -484,6 +605,7 @@ function createMainWindow(config: RookieDshConfig): BrowserWindow {
   });
 
   mainWindow = win;
+  createHarnessView();
   createFloatingView(win);
   createControlCenterView(win);
   win.webContents.on('did-finish-load', () => {
@@ -509,11 +631,15 @@ function createMainWindow(config: RookieDshConfig): BrowserWindow {
 }
 
 ipcMain.handle('runtime:start', async () => {
-  await deepSeekHarnessAdapter.start();
+  await runtimeOperationCoordinator.run('START', () => deepSeekHarnessAdapter.start());
 });
 
 ipcMain.handle('runtime:stop', async () => {
-  await deepSeekHarnessAdapter.stop();
+  await runtimeOperationCoordinator.run('STOP', () => deepSeekHarnessAdapter.stop());
+});
+
+ipcMain.handle('runtime:restart', async () => {
+  await runtimeOperationCoordinator.run('RESTART', () => deepSeekHarnessAdapter.restart());
 });
 
 ipcMain.handle('runtime:getStatus', () => deepSeekHarnessAdapter.getStatus());
@@ -533,7 +659,20 @@ ipcMain.handle('config:setUpdatePreferences', (_event, updates: UpdateConfig) =>
 ipcMain.handle('models:list', () => listModelEndpoints());
 ipcMain.handle('models:add', (_event, input: ModelEndpointInput) => addModelEndpoint(input));
 ipcMain.handle('models:remove', (_event, id: string) => removeModelEndpoint(id));
-ipcMain.handle('models:check', (_event, id: string) => checkModelEndpoint(id));
+ipcMain.handle('models:check', async (_event, id: string) => {
+  const before = listModelEndpoints().find((endpoint) => endpoint.id === id);
+  const endpoint = await checkModelEndpoint(id);
+  if (before?.status !== endpoint.status && (endpoint.status === 'ONLINE' || endpoint.status === 'OFFLINE')) {
+    recordEvent({
+      source: 'platform',
+      type: endpoint.status === 'ONLINE' ? 'model.online' : 'model.offline',
+      entityId: endpoint.id,
+      payload: { endpointId: endpoint.id, status: endpoint.status },
+      severity: endpoint.status === 'ONLINE' ? 'SUCCESS' : 'WARNING',
+    });
+  }
+  return endpoint;
+});
 ipcMain.handle('models:discover', (_event, id: string) => discoverModelEndpoint(id));
 ipcMain.handle('runtime:list', () => listRuntimeInstances());
 ipcMain.handle('runtime:checkVersion', async () => {
@@ -553,27 +692,67 @@ ipcMain.handle('runtimeProviders:setCredential', (_event, ref: string, value: st
 ipcMain.handle('updates:getStatus', () => getUpdateStatus());
 ipcMain.handle('updates:check', () => checkForUpdates());
 ipcMain.handle('updates:updateRuntime', async () => {
-  const result = await runtimeUpdateExecutor.executeRuntimeUpdate();
+  const result = await runtimeOperationCoordinator.run('UPDATE', () => runtimeUpdateExecutor.executeRuntimeUpdate());
   dshProviderBridge.invalidate();
+  recordEvent({
+    source: 'platform',
+    type: result.status === 'SUCCESS' ? 'update.completed' : 'update.failed',
+    entityId: 'deepseek-harness',
+    payload: { status: result.status, error: result.history.error ?? null },
+    severity: result.status === 'SUCCESS' ? 'SUCCESS' : 'ERROR',
+  });
   return result;
 });
 ipcMain.handle('updates:getHistory', () => runtimeUpdateExecutor.getHistory());
 ipcMain.handle('updates:getProgress', () => runtimeUpdateExecutor.getProgress());
 
 ipcMain.handle('core:overview', () => getCoreOverview());
-ipcMain.handle('workspace:create', (_event, input: WorkspaceCreateInput) => createWorkspace(input));
+// Legacy mutation channels intentionally delegate to Platform owners so they
+// receive the same validation and atomic audit-event behavior as new IPC.
+ipcMain.handle('workspace:create', (_event, input: WorkspaceCreateInput) => platformWorkspaceCreate(input));
 ipcMain.handle('workspace:list', () => listWorkspaces());
 ipcMain.handle('workspace:get', (_event, id: string) => getWorkspace(id));
-ipcMain.handle('workspace:deleteMetadata', (_event, id: string) => deleteWorkspaceMetadata(id));
-ipcMain.handle('workspace:bind', (_event, id: string, input: WorkspaceBindingInput) => bindWorkspace(id, input));
-ipcMain.handle('task:create', (_event, input: TaskCreateInput) => createTask(input));
+ipcMain.handle('workspace:deleteMetadata', (_event, id: string) => platformWorkspaceDelete(id));
+ipcMain.handle('workspace:bind', (_event, id: string, input: WorkspaceBindingInput) => platformWorkspaceBindCore(id, input));
+ipcMain.handle('task:create', (_event, input: TaskCreateInput) => platformTaskCreate(input));
 ipcMain.handle('task:list', (_event, workspaceId?: string) => listTasks(workspaceId));
 ipcMain.handle('task:get', (_event, id: string) => getTask(id));
-ipcMain.handle('task:updateStatus', (_event, id: string, input: TaskStatusUpdateInput) => updateTaskStatus(id, input.status));
-ipcMain.handle('run:create', (_event, input: RunCreateInput) => createRun(input));
+ipcMain.handle('task:updateStatus', (_event, id: string, input: TaskStatusUpdateInput) => platformTaskUpdate(id, { status: input.status }));
+ipcMain.handle('run:create', (_event, input: RunCreateInput) => platformRunCreate(input));
 ipcMain.handle('run:list', (_event, taskId?: string) => listRuns(taskId));
 ipcMain.handle('run:get', (_event, id: string) => getRun(id));
 ipcMain.handle('event:list', (_event, limit?: number) => listEvents(limit));
+
+ipcMain.handle('platform:resources:list', () => platformResourcesList());
+ipcMain.handle('platform:runtime:list', () => platformRuntimeList());
+ipcMain.handle('platform:models:list', () => platformModelsList());
+ipcMain.handle('platform:workspace:list', () => platformWorkspaceList());
+ipcMain.handle('platform:workspace:create', (_event, input: PlatformWorkspaceCreateInput) => platformWorkspaceCreate(input));
+ipcMain.handle('platform:workspace:update', (_event, id: string, input: PlatformWorkspaceUpdateInput) => platformWorkspaceUpdate(id, input));
+ipcMain.handle('platform:workspace:deleteMetadata', (_event, id: string) => platformWorkspaceDelete(id));
+ipcMain.handle('platform:workspace:bind', (_event, id: string, input: PlatformBindingInput) => platformWorkspaceBind(id, input));
+ipcMain.handle('platform:bindings:list', () => platformBindingsList());
+ipcMain.handle('platform:bindings:create', (_event, input: PlatformBindingInput) => platformBindingCreate(input));
+ipcMain.handle('platform:bindings:remove', (_event, id: string) => platformBindingRemove(id));
+ipcMain.handle('platform:overview', () => platformOverview());
+ipcMain.handle('platform:tasks:list', (_event, workspaceId?: string) => platformTaskList(workspaceId));
+ipcMain.handle('platform:tasks:create', (_event, input: TaskCreateInput) => platformTaskCreate(input));
+ipcMain.handle('platform:tasks:get', (_event, id: string) => platformTaskGet(id));
+ipcMain.handle('platform:tasks:update', (_event, id: string, input: TaskUpdateInput) => platformTaskUpdate(id, input));
+ipcMain.handle('platform:runs:list', (_event, taskId?: string, workspaceId?: string) => platformRunList(taskId, workspaceId));
+ipcMain.handle('platform:runs:create', (_event, input: RunCreateInput) => platformRunCreate(input));
+ipcMain.handle('platform:runs:get', (_event, id: string) => platformRunGet(id));
+ipcMain.handle('platform:runs:update', (_event, id: string, input: RunUpdateInput) => platformRunUpdate(id, input));
+ipcMain.handle('platform:runs:preflight', (_event, input: { taskId?: string; runId?: string }) => platformRunPreflight(input));
+ipcMain.handle('platform:events:list', (_event, limit?: number) => platformEventList(limit));
+
+ipcMain.handle('execution:preflight', (_event, taskId: string) => executionService.preflight(taskId));
+ipcMain.handle('execution:startRun', async (_event, taskId: string) => {
+  const result = await executionService.startRun(taskId);
+  syncCodexRuntime(codexAdapter.getStatus(), await codexAdapter.getVersion());
+  return result;
+});
+ipcMain.handle('execution:cancelRun', (_event, runId: string) => executionService.cancelRun(runId));
 
 ipcMain.on('shell:setPage', (_event, page: ShellPage) => {
   currentShellPage = page;
@@ -639,13 +818,14 @@ onDshStatusChanged((info) => {
     try {
       recordEvent({
         source: 'runtime',
-        type: 'runtime.statusChanged',
+        type: info.status === 'RUNNING' ? 'runtime.started' : info.status === 'FAILED' ? 'runtime.failed' : 'runtime.statusChanged',
         payload: {
           status: info.status,
           pid: info.pid,
           url: info.url,
           error: info.error,
         },
+        severity: info.status === 'RUNNING' ? 'SUCCESS' : info.status === 'FAILED' ? 'ERROR' : 'INFO',
         nativeId: info.pid ? String(info.pid) : undefined,
       });
     } catch (error) {
@@ -654,11 +834,23 @@ onDshStatusChanged((info) => {
   }
   broadcastRuntimeStatus(info);
 
-  if (info.status === 'RUNNING' && currentShellPage === 'harness') showHarnessView();
+  if (
+    currentShellPage === 'harness'
+    && (info.status === 'RUNNING' || info.readiness === 'WEB_READY' || info.readiness === 'PAGE_READY')
+  ) {
+    createHarnessView();
+    showHarnessView();
+  }
   if (info.status === 'STOPPED' || info.status === 'FAILED') {
     harnessNeedsReload = true;
+    harnessLoadRetryCount = 0;
+    clearHarnessLoadRetry();
     hideHarnessView();
   }
+});
+
+onDshOutputChanged((batch) => {
+  broadcastRuntimeOutput(batch);
 });
 
 function bootstrap(): void {
@@ -670,12 +862,24 @@ function bootstrap(): void {
     console.warn(`RookieDSH: failed to initialize Runtime registry (${String(error)}).`);
   }
   void checkDeepSeekHarnessVersion();
+  void codexAdapter.detect().then(async (detected) => {
+    if (!detected) return;
+    try {
+      syncCodexRuntime(codexAdapter.getStatus(), await codexAdapter.getVersion());
+    } catch (error) {
+      console.warn(`RookieDSH: failed to initialize Codex Runtime registry (${String(error)}).`);
+    }
+  });
+  void executionService.reconcileNonTerminalRuns().catch((error) => {
+    console.warn(`RookieDSH: Codex startup reconciliation degraded (${String(error)}).`);
+  });
   if (!config.runtime.autoStart) return;
 
-  void startRuntime().then(() => {
+  void runtimeOperationCoordinator.run('START', () => startRuntime()).then(() => {
     if (isQuitting || win.isDestroyed()) return;
     createHarnessView();
-    if (getRuntimeStatus().status === 'RUNNING' && currentShellPage === 'harness') showHarnessView();
+    const runtime = getRuntimeStatus();
+    if (runtime.status === 'RUNNING' && currentShellPage === 'harness') showHarnessView();
   }).catch((error: unknown) => {
     console.error('Harness runtime failed to start:', error);
     if (!win.isDestroyed()) win.focus();
@@ -696,8 +900,15 @@ function requestQuit(): void {
   if (isQuitting) return;
 
   isQuitting = true;
-  disposeEmbeddedViews();
-  void stopRuntime().finally(() => app.quit());
+  void runtimeOperationCoordinator.requestQuit(async () => {
+    disposeEmbeddedViews();
+    await executionService.shutdown();
+    await stopRuntime();
+    app.quit();
+  }).catch((error: unknown) => {
+    console.error(`RookieDSH: quit cleanup failed: ${String(error)}`);
+    app.quit();
+  });
 }
 
 app.on('before-quit', (event) => {

@@ -131,6 +131,22 @@ button { font: inherit; }
 .entity-row strong { overflow-wrap: anywhere; }
 .entity-row span { min-width: 0; color: var(--control-muted); overflow-wrap: anywhere; }
 .entity-row em { margin-right: 6px; color: var(--control-text); font-style: normal; }
+.workspace-create-form, .workspace-edit-form { display: grid; gap: 8px; }
+.workspace-create-form textarea, .workspace-edit-form textarea { min-height: 64px; resize: vertical; }
+.workspace-binding-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.workspace-binding-controls select { min-width: 0; }
+.task-create-form { display: grid; gap: 8px; }
+.task-create-form textarea { min-height: 72px; resize: vertical; }
+.task-workspace-empty { display: grid; gap: 8px; padding: 10px; border: 1px dashed var(--control-border); background: rgba(255, 255, 255, .03); }
+.task-workspace-empty p { margin: 0; line-height: 1.4; }
+.task-workspace-empty .secondary-button { justify-self: start; }
+.task-context-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.task-row { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.task-row select { min-width: 124px; }
+.task-select-button { display: grid; gap: 5px; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.task-select-button strong, .task-select-button span { overflow-wrap: anywhere; }
+.task-detail-card .core-latest-event { display: grid; gap: 5px; margin-top: 14px; }
+.task-detail-card .core-latest-event strong { display: block; color: var(--control-text); }
 
 .model-endpoint-form { display: grid; gap: 10px; margin-top: 16px; }
 .form-field { display: grid; min-width: 0; gap: 5px; color: var(--control-muted); font-size: 11px; }
@@ -196,6 +212,8 @@ button { font: inherit; }
   .control-center { padding: 15px; }
   .runtime-metrics { grid-template-columns: 1fr; }
   .core-metrics { grid-template-columns: 1fr; }
+  .task-context-grid, .task-row { grid-template-columns: 1fr; }
+  .task-row select { width: 100%; }
   .update-version-grid, .update-history-row, .update-history-row-outcome { grid-template-columns: 1fr; }
   .update-action-row { align-items: stretch; flex-direction: column; }
 }

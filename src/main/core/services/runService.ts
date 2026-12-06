@@ -15,7 +15,7 @@ export function getRun(id: string): Run | null {
 export function createRun(input: RunCreateInput): Run {
   let created: Run | null = null;
   updateCoreSnapshot((database) => {
-    created = createRunRecord(database, input, randomUUID());
+    created = createRunRecord(database, input, randomUUID(), new Date().toISOString());
   });
   if (!created) throw new Error('Run creation did not produce a record.');
   return created;

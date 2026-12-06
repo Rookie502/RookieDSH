@@ -8,6 +8,7 @@ import {
   stopRuntime,
 } from '../RuntimeManager';
 import { DshProviderBridge } from '../dsh/DshProviderBridge';
+import type { RuntimeExecutionPort } from '../execution/RuntimeExecutionPort';
 import { RuntimeAdapter, type RuntimeDescription } from './RuntimeAdapter';
 
 export class DeepSeekHarnessAdapter implements RuntimeAdapter {
@@ -55,5 +56,11 @@ export class DeepSeekHarnessAdapter implements RuntimeAdapter {
     const status = getRuntimeStatus().status;
     if (status !== 'STOPPED' && status !== 'FAILED') await stopRuntime();
     await startRuntime();
+  }
+
+  getExecutionPort(): RuntimeExecutionPort | null {
+    // v0.7.2 audit found only an internal one-shot headless plugin path, not
+    // a stable external session/control protocol. Do not fake an executor.
+    return null;
   }
 }

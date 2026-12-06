@@ -24,7 +24,7 @@ export function createTask(input: TaskCreateInput): Task {
 export function updateTaskStatus(id: string, status: TaskStatus): Task {
   let updated: Task | null = null;
   updateCoreSnapshot((database) => {
-    updated = updateTaskStatusRecord(database, id, status, new Date().toISOString());
+    updated = updateTaskStatusRecord(database, id, status, new Date().toISOString()).entity;
   });
   if (!updated) throw new Error('Task status update did not produce a record.');
   return updated;

@@ -17,6 +17,14 @@ export function saveRuntimeModelBinding(input: {
   const timestamp = new Date().toISOString();
   let saved: RuntimeModelBinding | null = null;
   updateCoreSnapshot((database) => {
+    if (!database.runtimeInstances.some((runtime) => runtime.id === input.runtimeId)) {
+      throw new Error(`Runtime not found: ${input.runtimeId}`);
+    }
+    const endpoint = database.modelEndpoints.find((candidate) => candidate.id === input.endpointId);
+    if (!endpoint) throw new Error(`Model endpoint not found: ${input.endpointId}`);
+    if (!endpoint.models.includes(input.modelId)) {
+      throw new Error(`Model ${input.modelId} is not registered on endpoint ${input.endpointId}.`);
+    }
     const existing = database.runtimeModelBindings.find((binding) => (
       binding.runtimeId === input.runtimeId
       && binding.endpointId === input.endpointId

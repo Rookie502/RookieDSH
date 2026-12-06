@@ -13,6 +13,7 @@ export {
   getDshState as getRuntimeStatus,
   markDshPageReady as markRuntimePageReady,
   onDshStatusChanged,
+  onDshOutputChanged,
   stopDsh as stopRuntime,
 } from './dshProcess';
 

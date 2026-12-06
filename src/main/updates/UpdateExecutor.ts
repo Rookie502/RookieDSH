@@ -3,6 +3,7 @@ import { getConfig } from '../config/configManager';
 import { getCoreSnapshot, updateCoreSnapshot } from '../core/store/coreStore';
 import { getRuntimeStatus, startRuntime, stopRuntime } from '../runtime/RuntimeManager';
 import { syncDeepSeekHarnessRuntime } from '../runtime/RuntimeRegistry';
+import { redactExternalText } from '../security/externalTextRedaction';
 import { DeepSeekHarnessUpdater } from './providers/DeepSeekHarnessUpdater';
 import type {
   RuntimeUpdateCheck,
@@ -201,7 +202,7 @@ export class UpdateExecutor {
       this.addLog('DeepSeek Harness update completed successfully.');
       return this.finish('SUCCESS', fromVersion, toVersion, null, startedAt, verified.version, shouldRestart ? 'SUCCEEDED' : 'NOT_REQUIRED', installationResult, restartResult, 'SUCCEEDED');
     } catch (error) {
-      const updateError = sanitizeMessage(error instanceof Error ? error.message : String(error));
+      const updateError = redactExternalText(error instanceof Error ? error.message : String(error));
       this.addLog(updateError, 'error');
       let rollbackError: string | null = null;
       let rollbackCompleted = false;
@@ -229,7 +230,7 @@ export class UpdateExecutor {
           restartResult = 'RESTART_SUCCEEDED';
         }
       } catch (rollbackFailure) {
-        rollbackError = sanitizeMessage(rollbackFailure instanceof Error ? rollbackFailure.message : String(rollbackFailure));
+        rollbackError = redactExternalText(rollbackFailure instanceof Error ? rollbackFailure.message : String(rollbackFailure));
         restartStatus = shouldRestart ? 'FAILED' : restartStatus;
         restartResult = shouldRestart ? 'RESTART_FAILED' : restartResult;
         this.addLog(`Recovery failed: ${rollbackError}`, 'error');
@@ -253,12 +254,17 @@ export class UpdateExecutor {
     const elapsedMs = startedAt
       ? Math.max(0, Date.parse(next.finishedAt ?? updatedAt) - Date.parse(startedAt))
       : 0;
+    const safeNext = {
+      ...next,
+      ...(next.message !== undefined ? { message: redactExternalText(next.message) } : {}),
+      ...(next.error !== undefined ? { error: next.error ? redactExternalText(next.error) : null } : {}),
+    };
     this.progress = {
       ...this.progress,
-      ...next,
+      ...safeNext,
       updatedAt,
       elapsedMs,
-      logs: next.logs ? [...next.logs].slice(-MAX_UPDATE_LOGS) : this.progress.logs,
+      logs: safeNext.logs ? [...safeNext.logs].slice(-MAX_UPDATE_LOGS) : this.progress.logs,
     };
     this.emitProgress();
   }
@@ -267,7 +273,7 @@ export class UpdateExecutor {
     const entry: RuntimeUpdateLogEntry = {
       timestamp: new Date().toISOString(),
       level,
-      message: sanitizeMessage(message),
+      message: redactExternalText(message),
     };
     this.setProgress({ logs: [...this.progress.logs, entry] });
   }
@@ -291,17 +297,18 @@ export class UpdateExecutor {
     outcome: RuntimeUpdateOutcome,
   ): RuntimeUpdateResult {
     const finishedAt = new Date().toISOString();
+    const safeError = error ? redactExternalText(error) : null;
     const message = status === 'SUCCESS'
       ? restartStatus === 'FAILED'
         ? 'Update installed successfully, but runtime restart failed.'
         : 'DeepSeek Harness update completed successfully.'
-      : error ?? 'DeepSeek Harness update failed.';
+      : safeError ?? 'DeepSeek Harness update failed.';
     this.setProgress({
       stage: outcome,
       message,
       fromVersion,
       toVersion,
-      error,
+      error: safeError,
       startedAt,
       finishedAt,
       installedVersion,
@@ -317,7 +324,7 @@ export class UpdateExecutor {
       toVersion,
       status,
       timestamp: finishedAt,
-      error,
+      error: safeError,
       installationResult,
       restartResult,
       outcome,
@@ -334,12 +341,6 @@ export class UpdateExecutor {
     const status = this.runtime.getStatus().status;
     if (status === 'RUNNING' || status === 'STARTING') await this.runtime.stop();
   }
-}
-
-function sanitizeMessage(message: string): string {
-  return message
-    .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
-    .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/gi, 'https://[redacted]@');
 }
 
 function cloneProgress(progress: RuntimeUpdateProgress): RuntimeUpdateProgress {

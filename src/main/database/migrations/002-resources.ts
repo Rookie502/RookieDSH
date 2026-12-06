@@ -24,5 +24,10 @@ export function migrateToResourceSchema(database: Omit<CoreDatabaseDocument, 'sc
     updateChecks: database.updateChecks ?? [],
     updateHistory: database.updateHistory ?? [],
     runtimeModelBindings: database.runtimeModelBindings ?? [],
+    resources: database.resources ?? [],
+    bindings: database.bindings ?? [],
+    capabilities: database.capabilities ?? [],
+    taskMetadata: database.taskMetadata ?? {},
+    runMetadata: database.runMetadata ?? {},
   };
 }

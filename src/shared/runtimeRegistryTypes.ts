@@ -1,6 +1,6 @@
 import type { RuntimeInfo, RuntimeStatus } from './types';
 
-export type RegisteredRuntimeType = 'deepseek-harness';
+export type RegisteredRuntimeType = 'deepseek-harness' | 'codex';
 
 export interface RuntimeInstance {
   id: string;

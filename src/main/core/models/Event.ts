@@ -1,1 +1,1 @@
-export type { CoreEvent, CoreEventInput, CoreEventSource } from '@shared/coreTypes';
+export type { CoreEvent, CoreEventInput, CoreEventSource, EventSeverity } from '@shared/coreTypes';

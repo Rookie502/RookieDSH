@@ -21,17 +21,50 @@ import type {
 } from './updateTypes';
 import type {
   CoreEvent,
+  DeleteResult,
+  EventSeverity,
   CoreOverview,
+  OperationConflict,
+  OperationConflictCode,
   Run,
+  RunContextPreflight,
   RunCreateInput,
+  RunUpdateInput,
   Task,
   TaskCreateInput,
+  TaskPriority,
   TaskStatus,
   TaskStatusUpdateInput,
+  TaskUpdateInput,
+  TransitionOutcome,
+  TransitionResult,
   Workspace,
   WorkspaceBindingInput,
   WorkspaceCreateInput,
+  WorkspaceUpdateInput,
 } from './coreTypes';
+import type {
+  PlatformBinding,
+  PlatformBindingInput,
+  PlatformOverview,
+  PlatformResource,
+  PlatformWorkspaceCreateInput,
+  PlatformWorkspaceUpdateInput,
+  PlatformWorkspaceView,
+} from './platformTypes';
+import type { RuntimeOperationConflict } from './runtimeOperationTypes';
+import type {
+  CommandReceipt,
+  DispatchReceipt,
+  ExecutionCapabilitySnapshot,
+  ExecutionCommand,
+  ExecutionRequest,
+  ExecutionPreflightResult,
+  ExecutionStartResult,
+  NativeExecutionEvent,
+  NativeExecutionSnapshot,
+  RuntimeSessionRef,
+} from './runtimeExecutionTypes';
 
 export type {
   DshCapabilitySet,
@@ -42,19 +75,52 @@ export type {
   RuntimeBindingInput,
   RuntimeModelBinding,
 };
+export type { RuntimeOperation, RuntimeOperationConflictCode, RuntimeOperationConflict } from './runtimeOperationTypes';
+export type {
+  CommandReceipt,
+  DispatchReceipt,
+  ExecutionCapabilitySnapshot,
+  ExecutionCommand,
+  ExecutionRequest,
+  ExecutionPreflightResult,
+  ExecutionStartResult,
+  NativeExecutionEvent,
+  NativeExecutionSnapshot,
+  RuntimeSessionRef,
+};
+export type {
+  PlatformBinding,
+  PlatformBindingInput,
+  PlatformOverview,
+  PlatformResource,
+  PlatformWorkspaceCreateInput,
+  PlatformWorkspaceUpdateInput,
+  PlatformWorkspaceView,
+};
 
 export type {
   CoreEvent,
+  DeleteResult,
+  EventSeverity,
   CoreOverview,
+  OperationConflict,
+  OperationConflictCode,
   Run,
+  RunContextPreflight,
   RunCreateInput,
+  RunUpdateInput,
   Task,
   TaskCreateInput,
+  TaskPriority,
   TaskStatus,
   TaskStatusUpdateInput,
+  TaskUpdateInput,
+  TransitionOutcome,
+  TransitionResult,
   Workspace,
   WorkspaceBindingInput,
   WorkspaceCreateInput,
+  WorkspaceUpdateInput,
 };
 export type {
   ModelEndpoint,
@@ -87,6 +153,11 @@ export interface RuntimeLogEntry {
   timestamp: string;
   stream: RuntimeLogStream;
   message: string;
+}
+
+/** Batched Runtime output notification; output is not a lifecycle transition. */
+export interface RuntimeOutputBatch {
+  entries: RuntimeLogEntry[];
 }
 
 export interface RuntimeDiagnosticEvent {
@@ -129,11 +200,13 @@ export interface RookieDshApi {
   runtime: {
     start(): Promise<void>;
     stop(): Promise<void>;
+    restart(): Promise<void>;
     getStatus(): Promise<RuntimeInfo>;
     getLogs(): Promise<RuntimeLogEntry[]>;
     getDiagnostics(): Promise<RuntimeDiagnostics>;
     getCapabilities(): Promise<DshCapabilitySet>;
     onStatusChanged(listener: (info: RuntimeInfo) => void): () => void;
+    onOutputChanged(listener: (batch: RuntimeOutputBatch) => void): () => void;
   };
   core: {
     getOverview(): Promise<CoreOverview>;
@@ -141,7 +214,7 @@ export interface RookieDshApi {
       create(input: WorkspaceCreateInput): Promise<Workspace>;
       list(): Promise<Workspace[]>;
       get(id: string): Promise<Workspace | null>;
-      deleteMetadata(id: string): Promise<boolean>;
+      deleteMetadata(id: string): Promise<DeleteResult>;
       bind(id: string, input: WorkspaceBindingInput): Promise<Workspace>;
     };
     tasks: {
@@ -162,7 +235,7 @@ export interface RookieDshApi {
   models: {
     list(): Promise<ModelEndpoint[]>;
     add(input: ModelEndpointInput): Promise<ModelEndpoint>;
-    remove(id: string): Promise<boolean>;
+    remove(id: string): Promise<DeleteResult>;
     check(id: string): Promise<ModelEndpoint>;
     discover(id: string): Promise<ModelEndpoint>;
   };
@@ -188,6 +261,46 @@ export interface RookieDshApi {
     getHistory(): Promise<UpdateHistory[]>;
     getProgress(): Promise<RuntimeUpdateProgress>;
     onProgressChanged(listener: (progress: RuntimeUpdateProgress) => void): () => void;
+  };
+  platform: {
+    resources: { list(): Promise<PlatformResource[]> };
+    runtime: { list(): Promise<PlatformResource[]> };
+    models: { list(): Promise<PlatformResource[]> };
+    workspace: {
+      list(): Promise<PlatformWorkspaceView[]>;
+      create(input: PlatformWorkspaceCreateInput): Promise<PlatformWorkspaceView>;
+      update(id: string, input: PlatformWorkspaceUpdateInput): Promise<PlatformWorkspaceView>;
+      deleteMetadata(id: string): Promise<DeleteResult>;
+      bind(id: string, input: PlatformBindingInput): Promise<PlatformWorkspaceView>;
+    };
+    bindings: {
+      list(): Promise<PlatformBinding[]>;
+      create(input: PlatformBindingInput): Promise<PlatformBinding>;
+      remove(id: string): Promise<boolean>;
+    };
+    tasks: {
+      list(workspaceId?: string): Promise<Task[]>;
+      create(input: TaskCreateInput): Promise<Task>;
+      get(id: string): Promise<Task | null>;
+      update(id: string, input: TaskUpdateInput): Promise<Task>;
+    };
+    runs: {
+      list(taskId?: string, workspaceId?: string): Promise<Run[]>;
+      create(input: RunCreateInput): Promise<Run>;
+      get(id: string): Promise<Run | null>;
+      update(id: string, input: RunUpdateInput): Promise<Run>;
+      preflight(input: { taskId?: string; runId?: string }): Promise<RunContextPreflight>;
+    };
+    events: {
+      list(limit?: number): Promise<CoreEvent[]>;
+      subscribe(listener: (event: CoreEvent) => void): () => void;
+    };
+    overview(): Promise<PlatformOverview>;
+  };
+  execution: {
+    preflight(taskId: string): Promise<ExecutionPreflightResult>;
+    startRun(taskId: string): Promise<ExecutionStartResult>;
+    cancelRun(runId: string): Promise<CommandReceipt>;
   };
   shell: {
     setPage(page: ShellPage): void;

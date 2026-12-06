@@ -2,7 +2,7 @@ import type {
   DshCapabilitySet,
   DshCredentialStatus,
 } from '@shared/runtimeBindingTypes';
-import { DshApiClient } from './DshApiClient';
+import { describeDshApiError, DshApiClient } from './DshApiClient';
 
 export interface DshSettingsNamespace {
   ns: string;
@@ -81,7 +81,7 @@ export class DshCapabilityProbe {
       settings = result;
       capabilities.providerWrite = result.writable;
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      errors.push(describeDshApiError(error));
     }
 
     try {
@@ -89,7 +89,7 @@ export class DshCapabilityProbe {
       providers = result.providers;
       capabilities.providerRead = true;
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      errors.push(describeDshApiError(error));
     }
 
     try {
@@ -99,7 +99,7 @@ export class DshCapabilityProbe {
       // still performed only by an explicit Discover action.
       capabilities.modelDiscovery = true;
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      errors.push(describeDshApiError(error));
     }
 
     const refs = collectCredentialRefs(settings?.namespaces ?? []);
@@ -110,7 +110,7 @@ export class DshCapabilityProbe {
       capabilities.credentialRead = true;
       capabilities.credentialWrite = Object.values(credentials).some((credential) => credential.writable);
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      errors.push(describeDshApiError(error));
     }
 
     const snapshot: DshCapabilitySnapshot = {

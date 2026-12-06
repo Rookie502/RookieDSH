@@ -1,1 +1,1 @@
-export type { Task, TaskCreateInput, TaskStatus, TaskStatusUpdateInput } from '../types/coreTypes';
+export type { Task, TaskCreateInput, TaskPriority, TaskStatus, TaskStatusUpdateInput, TaskUpdateInput } from '../types/coreTypes';

@@ -7,18 +7,26 @@ import {
 import type { Language, RookieDshConfig, UpdateConfig } from '@shared/configTypes';
 import type {
   CoreOverview,
+  CoreEvent,
   ModelEndpoint,
   RuntimeInstance,
   RuntimeDiagnostics,
   RuntimeInfo,
   RuntimeLogEntry,
   RuntimeUpdateProgress,
+  Run,
+  Task,
   UpdateHistory,
   SoftwareVersion,
   UpdateStatus,
   DshCapabilitySet,
   DshProviderSnapshot,
   RuntimeBindingInput,
+  PlatformBinding,
+  PlatformOverview,
+  PlatformResource,
+  PlatformWorkspaceView,
+  ExecutionPreflightResult,
 } from '@shared/types';
 import { detectSystemLanguage, setLanguage as setLocale, t } from '../../i18n';
 import OverviewView from './views/OverviewView';
@@ -105,12 +113,24 @@ export default function ControlCenter() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateHistory, setUpdateHistory] = useState<UpdateHistory[]>([]);
   const [updateProgress, setUpdateProgress] = useState<RuntimeUpdateProgress>(INITIAL_UPDATE_PROGRESS);
+  const [platformOverview, setPlatformOverview] = useState<PlatformOverview | null>(null);
+  const [platformResources, setPlatformResources] = useState<PlatformResource[]>([]);
+  const [platformModels, setPlatformModels] = useState<PlatformResource[]>([]);
+  const [platformWorkspaces, setPlatformWorkspaces] = useState<PlatformWorkspaceView[]>([]);
+  const [platformBindings, setPlatformBindings] = useState<PlatformBinding[]>([]);
+  const [platformTasks, setPlatformTasks] = useState<Task[]>([]);
+  const [platformRuns, setPlatformRuns] = useState<Run[]>([]);
+  const [platformEvents, setPlatformEvents] = useState<CoreEvent[]>([]);
+  const [executionPreflights, setExecutionPreflights] = useState<Record<string, ExecutionPreflightResult>>({});
+  const [startingTaskId, setStartingTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [resizing, setResizing] = useState(false);
   const resizeRef = useRef<ResizeState | null>(null);
   const [activeView, setActiveView] = useState<ControlCenterView>('overview');
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const providerRequestRef = useRef(0);
+  const platformRequestRef = useRef(0);
   const [language, setLanguageState] = useState<Language>(() => {
     const initialLanguage = detectSystemLanguage();
     setLocale(initialLanguage);
@@ -118,16 +138,18 @@ export default function ControlCenter() {
   });
 
   async function refreshProviderSnapshot(force = false): Promise<DshProviderSnapshot | null> {
+    const requestId = ++providerRequestRef.current;
     try {
       const next = force
         ? await window.rookiedsh?.runtimeProviders.refresh()
         : await window.rookiedsh?.runtimeProviders.list(false);
-      if (next) {
+      if (next && requestId === providerRequestRef.current) {
         setProviderSnapshot(next);
         setCapabilities(next.capabilities);
         return next;
       }
     } catch (error) {
+      if (requestId !== providerRequestRef.current) return null;
       setProviderSnapshot((current) => current ?? {
         providers: [],
         modelGroups: [],
@@ -157,11 +179,51 @@ export default function ControlCenter() {
     setLanguageState(nextConfig.language);
   }
 
+  async function refreshPlatform() {
+    const platform = window.rookiedsh?.platform;
+    if (!platform) return;
+    const requestId = ++platformRequestRef.current;
+    try {
+      const [nextOverview, nextResources, nextModels, nextWorkspaces, nextBindings, nextTasks, nextRuns, nextEvents] = await Promise.all([
+        platform.overview(),
+        platform.resources.list(),
+        platform.models.list(),
+        platform.workspace.list(),
+        platform.bindings.list(),
+        platform.tasks.list(),
+        platform.runs.list(),
+        platform.events.list(20),
+      ]);
+      if (requestId !== platformRequestRef.current) return;
+      setPlatformOverview(nextOverview);
+      setPlatformResources(nextResources);
+      setPlatformModels(nextModels);
+      setPlatformWorkspaces(nextWorkspaces);
+      setPlatformBindings(nextBindings);
+      setPlatformTasks(nextTasks);
+      setPlatformRuns(nextRuns);
+      setPlatformEvents(nextEvents);
+      if (window.rookiedsh?.execution) {
+        const readyTasks = nextTasks.filter((task) => task.status === 'READY');
+        const results = await Promise.all(readyTasks.map(async (task) => [task.id, await window.rookiedsh!.execution.preflight(task.id)] as const));
+        if (requestId !== platformRequestRef.current) return;
+        setExecutionPreflights(Object.fromEntries(results));
+      } else {
+        setExecutionPreflights({});
+      }
+    } catch (error) {
+      if (requestId !== platformRequestRef.current) return;
+      setActionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   useEffect(() => {
     if (!runtime) return;
 
     let disposed = false;
+    let refreshGeneration = 0;
     const refreshDetails = async () => {
+      const generation = ++refreshGeneration;
       try {
         const [nextLogs, nextDiagnostics, nextConfig, nextOverview, nextModelEndpoints, nextRuntimeInstances, nextUpdateStatus, nextHistory, nextProgress] = await Promise.all([
           runtime.getLogs(),
@@ -174,7 +236,7 @@ export default function ControlCenter() {
           window.rookiedsh?.updates.getHistory(),
           window.rookiedsh?.updates.getProgress(),
         ]);
-        if (disposed) return;
+        if (disposed || generation !== refreshGeneration) return;
         setLogs(nextLogs);
         setDiagnostics(nextDiagnostics);
         if (nextConfig) applyConfig(nextConfig);
@@ -185,6 +247,7 @@ export default function ControlCenter() {
         if (nextHistory) setUpdateHistory(nextHistory);
         if (nextProgress) setUpdateProgress(nextProgress);
         void refreshProviderSnapshot();
+        void refreshPlatform();
       } catch (error) {
         if (!disposed) setActionError(error instanceof Error ? error.message : String(error));
       }
@@ -195,8 +258,17 @@ export default function ControlCenter() {
       setInfo(nextInfo);
       void refreshDetails();
     });
+    const unsubscribeOutput = runtime.onOutputChanged((batch) => {
+      if (disposed) return;
+      setLogs((current) => [...current, ...batch.entries].slice(-300));
+    });
     const unsubscribeUpdateProgress = window.rookiedsh?.updates.onProgressChanged((nextProgress) => {
       if (!disposed) setUpdateProgress(nextProgress);
+    });
+    const unsubscribeEvents = window.rookiedsh?.platform.events.subscribe((event) => {
+      if (disposed) return;
+      setPlatformEvents((current) => [event, ...current.filter((candidate) => candidate.id !== event.id)].slice(0, 20));
+      void refreshPlatform();
     });
 
     void Promise.all([
@@ -228,11 +300,14 @@ export default function ControlCenter() {
         if (!disposed) setActionError(error instanceof Error ? error.message : String(error));
       });
     void refreshProviderSnapshot();
+    void refreshPlatform();
 
     return () => {
       disposed = true;
       unsubscribe();
+      unsubscribeOutput();
       unsubscribeUpdateProgress?.();
+      unsubscribeEvents?.();
     };
   }, [runtime]);
 
@@ -246,8 +321,7 @@ export default function ControlCenter() {
     if (!runtime) return;
     setActionError(null);
     try {
-      if (info.status === 'RUNNING' || info.status === 'STARTING') await runtime.stop();
-      await runtime.start();
+      await runtime.restart();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     }
@@ -258,6 +332,32 @@ export default function ControlCenter() {
     setActionError(null);
     try {
       await runtime.stop();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function startRun(taskId: string) {
+    if (!window.rookiedsh?.execution) return;
+    setStartingTaskId(taskId);
+    setActionError(null);
+    try {
+      await window.rookiedsh.execution.startRun(taskId);
+      await refreshPlatform();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStartingTaskId(null);
+    }
+  }
+
+  async function cancelRun(runId: string) {
+    if (!window.rookiedsh?.execution) return;
+    setActionError(null);
+    try {
+      const receipt = await window.rookiedsh.execution.cancelRun(runId);
+      if (!receipt.accepted) setActionError(receipt.error ?? t('tasks.cancelUnavailable'));
+      await refreshPlatform();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     }
@@ -289,6 +389,7 @@ export default function ControlCenter() {
     try {
       setUpdateStatus(await window.rookiedsh?.updates.check() ?? null);
       setRuntimeInstances(await window.rookiedsh?.runtimes.list() ?? []);
+      await refreshPlatform();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -448,6 +549,7 @@ export default function ControlCenter() {
             providerCount={providerSnapshot?.providers.length ?? 0}
             bindingCount={providerSnapshot?.bindings.length ?? 0}
             providerSyncHealthy={providerSnapshot ? providerSnapshot.bindings.every((binding) => binding.status === 'SYNCED') : null}
+            platformOverview={platformOverview}
           />
         )}
         {activeView === 'runtime' && (
@@ -464,6 +566,8 @@ export default function ControlCenter() {
             capabilities={capabilities ?? providerSnapshot?.capabilities ?? null}
             providerCount={providerSnapshot?.providers.length ?? 0}
             onManageProviders={() => setActiveView('models')}
+            boundModelCount={platformBindings.filter((binding) => binding.type === 'RUNTIME_MODEL' && binding.sourceId === 'deepseek-harness').length}
+            workspaceUsage={platformBindings.filter((binding) => binding.type === 'WORKSPACE_RUNTIME' && binding.targetId === 'deepseek-harness').length}
           />
         )}
         {activeView === 'models' && (
@@ -473,6 +577,7 @@ export default function ControlCenter() {
             providers={providerSnapshot?.providers ?? []}
             bindings={providerSnapshot?.bindings ?? []}
             capabilities={providerSnapshot?.capabilities ?? null}
+            platformModels={platformModels}
             onRefreshProviders={() => void refreshProviderSnapshot(true)}
             onImportProvider={async (providerId) => {
               const endpoint = await window.rookiedsh?.runtimeProviders.import(providerId);
@@ -489,8 +594,29 @@ export default function ControlCenter() {
             }}
           />
         )}
-        {activeView === 'workspace' && <WorkspaceView />}
-        {activeView === 'tasks' && <TasksView />}
+        {activeView === 'workspace' && (
+          <WorkspaceView
+            workspaces={platformWorkspaces}
+            resources={platformResources}
+            onRefresh={() => void refreshPlatform()}
+          />
+        )}
+        {activeView === 'tasks' && (
+          <TasksView
+            tasks={platformTasks}
+            workspaces={platformWorkspaces}
+            resources={platformResources}
+            runs={platformRuns}
+            events={platformEvents}
+            modelBindings={providerSnapshot?.bindings ?? []}
+            executionPreflights={executionPreflights}
+            startingTaskId={startingTaskId}
+            onStartRun={(taskId) => void startRun(taskId)}
+            onCancelRun={(runId) => void cancelRun(runId)}
+            onOpenWorkspace={() => setActiveView('workspace')}
+            onRefresh={() => void refreshPlatform()}
+          />
+        )}
         {activeView === 'updates' && (
           <UpdatesView
             status={updateStatus}
